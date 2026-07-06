@@ -1,0 +1,97 @@
+<!doctype html>
+<!-- ==========================================================================
+  replay.html — OFFLINE scrubbable replay
+  --------------------------------------------------------------------------
+  Loads a finished events.json and plays it back with a play/pause + scrub bar.
+  Proves the recording is valid before you build streaming on top of it.
+  Built on the raw rrweb.Replayer (not rrweb-player, which wouldn't mount in
+  our setup) so the timeline UI is ~20 lines we control.
+    rrweb replay guide: https://github.com/rrweb-io/rrweb/blob/master/guide.md#replay
+=========================================================================== -->
+<html>
+<head>
+  <meta charset="utf8" />
+  <title>rrweb replay</title>
+  <!-- Load rrweb LOCALLY (not a CDN): works offline / behind locked-down networks,
+       and it's the SAME bundle record.ts injects, so event formats always match.
+       A plain <script> is blocking, so window.rrweb is defined before the code below runs. -->
+  <script src="./vendor/rrweb.js"></script>
+  <link rel="stylesheet" href="./vendor/rrweb.css" />  <!-- styles the replay iframe; without it the stage is blank -->
+  <style>
+    body { margin: 0; font-family: system-ui; background: #f6f6f7; }
+    #bar { display: flex; gap: 12px; align-items: center; padding: 10px 16px; background: #fff; border-bottom: 1px solid #e5e5e5; position: sticky; top: 0; }
+    #bar button { padding: 6px 14px; cursor: pointer; }
+    #seek { flex: 1; }
+    #time { font-variant-numeric: tabular-nums; font-size: 13px; color: #555; min-width: 90px; }
+    #stage { display: flex; justify-content: center; padding: 16px; }
+    #err { color: #c00; font-family: monospace; padding: 16px; }
+  </style>
+</head>
+<body>
+  <!-- controls: play/pause button, a native range slider (the scrubber), a clock -->
+  <div id="bar">
+    <button id="playBtn">⏸ Pause</button>
+    <!-- <input type=range> = the scrub bar. docs: https://developer.mozilla.org/en-US/docs/Web/HTML/Element/input/range -->
+    <input id="seek" type="range" min="0" value="0" step="1" />
+    <span id="time">0.0 / 0.0s</span>
+  </div>
+  <div id="stage"></div>   <!-- rrweb mounts the replay iframe in here -->
+  <div id="err"></div>     <!-- errors surface here instead of a silent blank page -->
+  <script>
+    // Async IIFE (immediately-invoked function): lets us use `await` in a plain
+    // script, and try/catch shows failures in #err instead of a blank page.
+    //   IIFE: https://developer.mozilla.org/en-US/docs/Glossary/IIFE
+    (async () => {
+      try {
+        // Fetch the recording. fetch() → Response (async), .json() → parsed array (async).
+        //   docs: https://developer.mozilla.org/en-US/docs/Web/API/Window/fetch
+        const events = await (await fetch('./events.json')).json();
+        if (events.length < 2) throw new Error('only ' + events.length + ' events — record a longer session');
+
+        // Replayer builds an iframe inside #stage, reconstructs the DOM from the full
+        // snapshot (event type 2), and gets ready to apply the incremental diffs (type 3).
+        //   docs: https://github.com/rrweb-io/rrweb/blob/master/guide.md#replay
+        const replayer = new rrweb.Replayer(events, { root: document.getElementById('stage') });
+        const total = replayer.getMetaData().totalTime;   // session length in ms
+        const seek = document.getElementById('seek');
+        const time = document.getElementById('time');
+        const playBtn = document.getElementById('playBtn');
+        seek.max = String(total);                          // slider spans 0..total ms
+
+        let playing = true;
+        replayer.play();                                   // start from t=0
+
+        // While playing, poll the replayer's clock every 100ms and move the slider to match.
+        //   setInterval: https://developer.mozilla.org/en-US/docs/Web/API/setInterval
+        setInterval(() => {
+          if (!playing) return;
+          const t = Math.min(replayer.getCurrentTime(), total);
+          seek.value = String(t);
+          time.textContent = (t / 1000).toFixed(1) + ' / ' + (total / 1000).toFixed(1) + 's';   // ms → seconds, 1 dp
+        }, 100);
+
+        // Dragging the slider = scrub. `input` fires continuously while dragging;
+        // replayer.pause(t) jumps to timestamp t and holds (rebuilds the DOM at that moment).
+        //   input event: https://developer.mozilla.org/en-US/docs/Web/API/Element/input_event
+        seek.addEventListener('input', () => {
+          const t = Number(seek.value);
+          replayer.pause(t);          // seek + hold
+          playing = false;
+          playBtn.textContent = '▶ Play';
+          time.textContent = (t / 1000).toFixed(1) + ' / ' + (total / 1000).toFixed(1) + 's';
+        });
+
+        // Play/pause toggle. Resume from wherever the slider currently sits.
+        playBtn.addEventListener('click', () => {
+          if (playing) { replayer.pause(); playBtn.textContent = '▶ Play'; }
+          else { replayer.play(Number(seek.value)); playBtn.textContent = '⏸ Pause'; }
+          playing = !playing;
+        });
+      } catch (e) {
+        document.getElementById('err').textContent = 'replay failed: ' + e.message;
+        console.error(e);
+      }
+    })();
+  </script>
+</body>
+</html>

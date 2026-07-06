@@ -1,0 +1,6 @@
+node_modules/
+events.json
+*.png
+.DS_Store
+.cursor/
+*.log

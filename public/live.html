@@ -1,0 +1,130 @@
+<!doctype html>
+<!-- ==========================================================================
+  live.html — LIVE viewer (live playback + scrubbable replay)
+  --------------------------------------------------------------------------
+  Connects to server.ts over a WebSocket, accumulates events into ONE buffer,
+  and shows it two ways:
+    🔴 Live  — an rrweb Replayer in liveMode that jumps to "now" and follows new events
+    ⏸ Scrub — a normal Replayer over the buffer so far, with a seek bar
+  Same buffer, two views. That's the whole design.
+    rrweb replay/live guide: https://github.com/rrweb-io/rrweb/blob/master/guide.md#replay
+=========================================================================== -->
+<html>
+<head>
+  <meta charset="utf8" />
+  <title>rrweb live</title>
+  <!-- served by server.ts from ./vendor — same bundle the recorder uses (matching event format). -->
+  <script src="./vendor/rrweb.js"></script>
+  <link rel="stylesheet" href="./vendor/rrweb.css" />
+  <style>
+    body { margin: 0; font-family: system-ui; background: #f6f6f7; }
+    #bar { display: flex; gap: 12px; align-items: center; padding: 10px 16px; background: #fff; border-bottom: 1px solid #e5e5e5; position: sticky; top: 0; }
+    #bar button { padding: 6px 14px; cursor: pointer; }
+    #seek { flex: 1; }
+    #time { font-variant-numeric: tabular-nums; font-size: 13px; color: #555; min-width: 90px; }
+    #status { font-size: 13px; color: #666; }
+    #stage { display: flex; justify-content: center; padding: 16px; }
+  </style>
+</head>
+<body>
+  <div id="bar">
+    <button id="liveBtn">🔴 Live</button>
+    <button id="scrubBtn">⏸ Scrub</button>
+    <!-- seek + clock only shown in scrub mode -->
+    <input id="seek" type="range" min="0" value="0" step="1" style="display:none" />
+    <span id="time" style="display:none">0.0s</span>
+    <span id="status">connecting…</span>
+  </div>
+  <div id="stage"></div>
+
+  <script>
+    // The client's own copy of the event buffer — grows forever from the socket.
+    // LIVE and SCRUB are two views of THIS one array. `replayer` is whichever
+    // Replayer is currently mounted; `mode` tracks which view we're in.
+    const events = [];
+    let replayer = null;
+    let mode = 'live';
+
+    const stage = document.getElementById('stage');
+    const status = document.getElementById('status');
+    const seek = document.getElementById('seek');
+    const time = document.getElementById('time');
+
+    // Destroy the current Replayer + clear the stage before mounting a new one.
+    function teardown() { stage.innerHTML = ''; replayer = null; }
+
+    // ── LIVE view ──────────────────────────────────────────────────────────
+    // A Replayer in liveMode tracks wall-clock time: it renders events up to
+    // `baseline + realTimeElapsed`. We set baseline to the LATEST event, so on
+    // connect it renders ALL history instantly (jump to "now"), then follows new
+    // events as they arrive. (baseline = FIRST event would replay from t=0 at 1x —
+    // that was the "not realtime" bug.)
+    //   Replayer + liveMode/startLive: https://github.com/rrweb-io/rrweb/blob/master/guide.md#replay
+    function startLive() {
+      mode = 'live';
+      seek.style.display = 'none'; time.style.display = 'none';
+      teardown();
+      if (events.length < 2) { status.textContent = 'waiting for events…'; return; }
+      replayer = new rrweb.Replayer(events.slice(), { root: stage, liveMode: true });
+      replayer.startLive(events[events.length - 1].timestamp);   // baseline = latest → present, then follow
+      status.textContent = '🔴 live';
+    }
+
+    // ── SCRUB view ─────────────────────────────────────────────────────────
+    // A normal (non-live) Replayer over a frozen snapshot of the buffer, plus a
+    // seek bar. Freezing avoids the timeline shifting under you while new live
+    // events arrive; hit 🔴 Live to jump back to the present.
+    function startScrub() {
+      mode = 'scrub';
+      teardown();
+      if (events.length < 2) { status.textContent = 'nothing to replay yet'; return; }
+      replayer = new rrweb.Replayer(events.slice(), { root: stage });   // frozen copy of the buffer
+      const total = replayer.getMetaData().totalTime;
+      seek.max = String(total); seek.value = '0';
+      seek.style.display = 'inline'; time.style.display = 'inline';
+      replayer.pause(0);                                               // show the start, held
+      time.textContent = '0.0 / ' + (total / 1000).toFixed(1) + 's';
+      // drag → seek to that timestamp. input event: https://developer.mozilla.org/en-US/docs/Web/API/Element/input_event
+      seek.oninput = () => {
+        const t = Number(seek.value);
+        replayer.pause(t);
+        time.textContent = (t / 1000).toFixed(1) + ' / ' + (total / 1000).toFixed(1) + 's';
+      };
+      status.textContent = '⏸ scrub — drag the bar, hit Live to catch up';
+    }
+
+    document.getElementById('liveBtn').onclick = startLive;
+    document.getElementById('scrubBtn').onclick = startScrub;
+
+    // ── transport (the WebSocket) ────────────────────────────────────────────
+    // Connect to the same host that served this page. server.ts sends:
+    //   { kind: 'history', events }  once on connect  → catch up from t=0
+    //   { kind: 'live',    event }   per new event     → real-time tail
+    //   { kind: 'reset' }            on a new /start   → clear and start over
+    //   WebSocket API: https://developer.mozilla.org/en-US/docs/Web/API/WebSocket
+    const ws = new WebSocket('ws://' + location.host);
+    ws.onopen = () => { status.textContent = 'connected'; };
+    ws.onclose = () => { status.textContent = 'disconnected'; };
+    ws.onmessage = (m) => {
+      const msg = JSON.parse(m.data);
+      if (msg.kind === 'history') {
+        events.push(...msg.events);   // the full backlog
+        startLive();
+      } else if (msg.kind === 'live') {
+        events.push(msg.event);       // always grow the buffer (scrub needs full history)
+        if (mode === 'live') {
+          // Bootstrap: if the viewer connected before ANY events existed, no Replayer
+          // is mounted yet — start it once we have enough (meta + full snapshot).
+          // Otherwise feed the new event to the running live Replayer in real time.
+          if (!replayer && events.length >= 2) startLive();
+          else if (replayer) replayer.addEvent(msg.event);
+        }
+      } else if (msg.kind === 'reset') {
+        events.length = 0;
+        teardown();
+        status.textContent = 'new session starting…';
+      }
+    };
+  </script>
+</body>
+</html>
